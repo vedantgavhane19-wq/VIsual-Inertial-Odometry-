@@ -26,15 +26,25 @@ Increase the FPGA polling timeout in TrackKLT.cpp to 40 ms
 Open ~/openvins_ws/src/open_vins/ov_core/src/track/TrackKLT.cpp around line 200 and replace the fixed 1500000 loop counter with a wall-clock timeout so the 100 MHz core has enough headroom under ROS 2 DDR traffic:
 
 // 100 MHz PL clock takes ~21 ms for 2,094,983 cycles; allow 40 ms headroom
-bool hw_success = false;
-while (true) {
-  if (g_axi[0x00 / 4] & 0x02) { // ap_done is high
-    hw_success = true;
-    break;
+  bool hw_success = false;
+  while (true) {
+    if (g_axi[0x00 / 4] & 0x02) { // ap_done is high
+      hw_success = true;
+      break;
+    }
+    auto elapsed_us = std::chrono::duration_cast<std::chrono::microseconds>(
+        std::chrono::high_resolution_clock::now() - t_hw_start).count();
+    if (elapsed_us > 40000) { // 40 ms timeout
+      break;
+    }
+    asm volatile("yield"); // Non-blocking CPU pipeline hint (no context switch)
   }
-  auto elapsed_us = std::chrono::duration_cast<std::chrono::microseconds>(
-      std::chrono::high_resolution_clock::now() - t_hw_start).count();
-  if (elapsed_us > 40000) { // 40 ms timeout
-    break;
+  g_axi[0x00 / 4] = 0x00;
+
+  if (!hw_success) {
+    PRINT_ERROR(RED "[OpenVINS-FPGA] Timeout (>40ms)! AXI status: 0x%X\n" RESET, g_axi[0x00 / 4]);
+    return; // Fallback to CPU FAST cleanly without stalling
   }
-}
+
+  auto t_hw_end = std::chrono::high_resolution_clock::now();
+  double hw_latency_ms = std::chrono::duration<double, std::milli>(t_hw_end - t_hw_start).count();
