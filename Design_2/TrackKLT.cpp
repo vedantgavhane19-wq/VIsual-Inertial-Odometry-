@@ -21,14 +21,14 @@
 
 #include "TrackKLT.h"
 
+#include <algorithm>
 #include <chrono>
 #include <fcntl.h>
-#include <unistd.h>
-#include <sys/mman.h>
+#include <mutex>
 #include <stdint.h>
 #include <string.h>
-#include <mutex>
-#include <algorithm>
+#include <sys/mman.h>
+#include <unistd.h>
 
 #include "Grider_FAST.h"
 #include "Grider_GRID.h"
@@ -59,7 +59,7 @@ static constexpr int FPGA_H = 320;
 static constexpr size_t FPGA_FRAME_BYTES = FPGA_W * FPGA_H;
 static constexpr size_t FPGA_TOTAL_BYTES = FPGA_FRAME_BYTES * 2;
 static constexpr int FPGA_THRESH = 900; // Calibrated HCD threshold
-static constexpr int FPGA_K = 2621;      // k = 0.04 in Q0.16 format
+static constexpr int FPGA_K = 2621;     // k = 0.04 in Q0.16 format
 } // namespace
 
 TrackKLT::TrackKLT(std::unordered_map<size_t, std::shared_ptr<CamBase>> cameras, int numfeats, int numaruco, bool stereo,
@@ -75,24 +75,35 @@ TrackKLT::~TrackKLT() {
 
 void TrackKLT::init_fpga() {
   std::lock_guard<std::mutex> lock(g_fpga_mutex);
-  if (g_fpga_ready) return;
+  if (g_fpga_ready)
+    return;
 
   // 1. Read physical address dynamically from udmabuf0 sysfs
   FILE *f_addr = fopen("/sys/class/u-dma-buf/udmabuf0/phys_addr", "r");
   if (!f_addr || fscanf(f_addr, "%lx", &g_phys_in) != 1) {
     PRINT_WARNING(YELLOW "[OpenVINS-FPGA] Cannot read udmabuf0 phys_addr. CPU fallback active.\n" RESET);
-    if (f_addr) fclose(f_addr);
+    if (f_addr)
+      fclose(f_addr);
     return;
   }
   fclose(f_addr);
 
   // 2. Configure u-dma-buf cache sync parameters (CRITICAL: prevents syncing 0 bytes)
   FILE *f_sz = fopen("/sys/class/u-dma-buf/udmabuf0/sync_size", "w");
-  if (f_sz) { fprintf(f_sz, "%zu\n", FPGA_TOTAL_BYTES); fclose(f_sz); }
+  if (f_sz) {
+    fprintf(f_sz, "%zu\n", FPGA_TOTAL_BYTES);
+    fclose(f_sz);
+  }
   FILE *f_dir = fopen("/sys/class/u-dma-buf/udmabuf0/sync_direction", "w");
-  if (f_dir) { fprintf(f_dir, "3\n"); fclose(f_dir); } // 3 = DMA_BIDIRECTIONAL
+  if (f_dir) {
+    fprintf(f_dir, "3\n");
+    fclose(f_dir);
+  } // 3 = DMA_BIDIRECTIONAL
   FILE *f_off = fopen("/sys/class/u-dma-buf/udmabuf0/sync_offset", "w");
-  if (f_off) { fprintf(f_off, "0\n"); fclose(f_off); }
+  if (f_off) {
+    fprintf(f_off, "0\n");
+    fclose(f_off);
+  }
 
   // 3. Open udmabuf0 for DMA memory
   g_udma_fd = open("/dev/udmabuf0", O_RDWR);
@@ -102,7 +113,9 @@ void TrackKLT::init_fpga() {
   }
   g_shared_mem = (uint8_t *)mmap(NULL, FPGA_TOTAL_BYTES, PROT_READ | PROT_WRITE, MAP_SHARED, g_udma_fd, 0);
   if (g_shared_mem == MAP_FAILED) {
-    close(g_udma_fd); g_udma_fd = -1; g_shared_mem = nullptr;
+    close(g_udma_fd);
+    g_udma_fd = -1;
+    g_shared_mem = nullptr;
     return;
   }
 
@@ -110,15 +123,21 @@ void TrackKLT::init_fpga() {
   g_mem_fd = open("/dev/mem", O_RDWR | O_SYNC);
   if (g_mem_fd < 0) {
     PRINT_WARNING(YELLOW "[OpenVINS-FPGA] Failed to open /dev/mem (run with sudo). CPU fallback active.\n" RESET);
-    munmap(g_shared_mem, FPGA_TOTAL_BYTES); g_shared_mem = nullptr;
-    close(g_udma_fd); g_udma_fd = -1;
+    munmap(g_shared_mem, FPGA_TOTAL_BYTES);
+    g_shared_mem = nullptr;
+    close(g_udma_fd);
+    g_udma_fd = -1;
     return;
   }
   g_axi = (volatile uint32_t *)mmap(NULL, 0x10000, PROT_READ | PROT_WRITE, MAP_SHARED, g_mem_fd, 0xB0000000);
   if (g_axi == MAP_FAILED) {
-    close(g_mem_fd); g_mem_fd = -1; g_axi = nullptr;
-    munmap(g_shared_mem, FPGA_TOTAL_BYTES); g_shared_mem = nullptr;
-    close(g_udma_fd); g_udma_fd = -1;
+    close(g_mem_fd);
+    g_mem_fd = -1;
+    g_axi = nullptr;
+    munmap(g_shared_mem, FPGA_TOTAL_BYTES);
+    g_shared_mem = nullptr;
+    close(g_udma_fd);
+    g_udma_fd = -1;
     return;
   }
 
@@ -142,18 +161,37 @@ void TrackKLT::init_fpga() {
 
 void TrackKLT::close_fpga() {
   std::lock_guard<std::mutex> lock(g_fpga_mutex);
-  if (g_sync_dev >= 0) { close(g_sync_dev); g_sync_dev = -1; }
-  if (g_sync_cpu >= 0) { close(g_sync_cpu); g_sync_cpu = -1; }
-  if (g_axi && g_axi != MAP_FAILED) { munmap((void *)g_axi, 0x10000); g_axi = nullptr; }
-  if (g_mem_fd >= 0) { close(g_mem_fd); g_mem_fd = -1; }
-  if (g_shared_mem && g_shared_mem != MAP_FAILED) { munmap(g_shared_mem, FPGA_TOTAL_BYTES); g_shared_mem = nullptr; }
-  if (g_udma_fd >= 0) { close(g_udma_fd); g_udma_fd = -1; }
+  if (g_sync_dev >= 0) {
+    close(g_sync_dev);
+    g_sync_dev = -1;
+  }
+  if (g_sync_cpu >= 0) {
+    close(g_sync_cpu);
+    g_sync_cpu = -1;
+  }
+  if (g_axi && g_axi != MAP_FAILED) {
+    munmap((void *)g_axi, 0x10000);
+    g_axi = nullptr;
+  }
+  if (g_mem_fd >= 0) {
+    close(g_mem_fd);
+    g_mem_fd = -1;
+  }
+  if (g_shared_mem && g_shared_mem != MAP_FAILED) {
+    munmap(g_shared_mem, FPGA_TOTAL_BYTES);
+    g_shared_mem = nullptr;
+  }
+  if (g_udma_fd >= 0) {
+    close(g_udma_fd);
+    g_udma_fd = -1;
+  }
   g_fpga_ready = false;
 }
 
 void TrackKLT::detect_fpga(const cv::Mat &img, std::vector<cv::KeyPoint> &pts_ext) {
   pts_ext.clear();
-  if (!g_fpga_ready || img.empty()) return;
+  if (!g_fpga_ready || img.empty())
+    return;
 
   std::lock_guard<std::mutex> lock(g_fpga_mutex);
 
@@ -202,7 +240,7 @@ void TrackKLT::detect_fpga(const cv::Mat &img, std::vector<cv::KeyPoint> &pts_ex
   auto t_hw_start = std::chrono::high_resolution_clock::now();
   g_axi[0x00 / 4] = 0x01; // AP_START
 
-  // 100 MHz PL clock takes ~21 ms for 2,094,983 cycles; allow 40 ms headroom
+  // 100 MHz PL clock takes ~1.6-21 ms depending on DDR load; allow 40 ms headroom
   bool hw_success = false;
   while (true) {
     if (g_axi[0x00 / 4] & 0x02) { // ap_done is high
@@ -261,17 +299,6 @@ void TrackKLT::detect_fpga(const cv::Mat &img, std::vector<cv::KeyPoint> &pts_ex
     candidates.resize(800);
   }
   pts_ext = std::move(candidates);
-
-  // Refine quantized 480x320 centroids to sub-pixel accuracy on native 752x480 image
-  if (!pts_ext.empty()) {
-    std::vector<cv::Point2f> pts_2f;
-    cv::KeyPoint::convert(pts_ext, pts_2f);
-    cv::cornerSubPix(gray, pts_2f, cv::Size(5, 5), cv::Size(-1, -1),
-                     cv::TermCriteria(cv::TermCriteria::EPS + cv::TermCriteria::COUNT, 10, 0.01));
-    for (size_t k = 0; k < pts_ext.size(); k++) {
-      pts_ext[k].pt = pts_2f[k];
-    }
-  }
 
   // 8. Console log confirmation
   printf(GREEN "[OpenVINS-FPGA] Frame processed on FPGA! Extracted %zu corners in %.2f ms\n" RESET,
@@ -679,10 +706,18 @@ void TrackKLT::perform_detection_monocular(const std::vector<cv::Mat> &img0pyr, 
     grid_2d_close.at<uint8_t>(y_grid, x_grid) = 255;
   }
 
+  // Cap and refine ONLY the surviving new features to sub-pixel accuracy
+  if ((int)pts0_new.size() > num_featsneeded) {
+    pts0_new.resize(num_featsneeded);
+    kpts0_new.resize(num_featsneeded);
+  }
+  if (!pts0_new.empty()) {
+    cv::cornerSubPix(img0pyr.at(0), pts0_new, cv::Size(5, 5), cv::Size(-1, -1),
+                     cv::TermCriteria(cv::TermCriteria::EPS + cv::TermCriteria::COUNT, 10, 0.01));
+  }
+
   // Append new features up to configured num_features limit
   for (size_t i = 0; i < pts0_new.size(); i++) {
-    if ((int)pts0.size() >= num_features)
-      break;
     kpts0_new.at(i).pt = pts0_new.at(i);
     pts0.push_back(kpts0_new.at(i));
     size_t temp = ++currid;
