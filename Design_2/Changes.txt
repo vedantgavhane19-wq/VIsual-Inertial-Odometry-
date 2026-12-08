@@ -1,0 +1,28 @@
+Create and compile the corrected design_2.dtbo
+Run this block to write design_2.dts and compile it directly into /lib/firmware/xilinx/design_2/design_2.dtbo:
+
+
+cat << 'EOF' > ~/design_2.dts
+/dts-v1/;
+/plugin/;
+
+/ {
+    fragment@0 {
+        target = <&fpga_full>;
+        __overlay__ {
+            #address-cells = <2>;
+            #size-cells = <2>;
+            firmware-name = "design_2.bit.bin";
+            resets = <&zynqmp_reset 116>, <&zynqmp_reset 117>, <&zynqmp_reset 118>, <&zynqmp_reset 119>;
+        };
+    };
+
+    fragment@1 {
+        target = <&afi0>;
+        __overlay__ {
+            config-afi = <0 0x000>, <1 0x000>, <14 0x000>;
+        };
+    };
+};
+EOF
+sudo dtc -@ -I dts -O dtb -o /lib/firmware/xilinx/design_2/design_2.dtbo ~/design_2.dts
