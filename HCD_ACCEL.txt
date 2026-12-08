@@ -645,3 +645,66 @@ private:
     ssize_t s = write(g_sync_cpu, "1", 1);
     (void)s;
   }
+
+
+
+
+
+
+
+
+
+  auto t_hw_end = std::chrono::high_resolution_clock::now();
+  double hw_latency_ms = std::chrono::duration<double, std::milli>(t_hw_end - t_hw_start).count();
+
+  // 6. Invalidate CPU cache to read FPGA results from DDR
+  if (g_sync_cpu >= 0) {
+    lseek(g_sync_cpu, 0, SEEK_SET);
+    ssize_t s = write(g_sync_cpu, "1", 1);
+    (void)s;
+  }
+
+  // 7. Centroid extraction via connected components
+  cv::Mat mask_fpga(FPGA_H, FPGA_W, CV_8UC1, g_shared_mem + FPGA_FRAME_BYTES);
+  cv::Mat binary_mask = (mask_fpga > 0);
+  cv::Mat labels, stats, centroids;
+  int n_labels = cv::connectedComponentsWithStats(binary_mask, labels, stats, centroids, 8);
+
+  float scale_u = static_cast<float>(img.cols) / static_cast<float>(FPGA_W);
+  float scale_v = static_cast<float>(img.rows) / static_cast<float>(FPGA_H);
+
+  for (int i = 1; i < n_labels && i <= 800; i++) {
+    float cx = static_cast<float>(centroids.at<double>(i, 0)) * scale_u;
+    float cy = static_cast<float>(centroids.at<double>(i, 1)) * scale_v;
+    pts_ext.emplace_back(cx, cy, 1.0f);
+  }
+
+  // 8. Console log confirmation
+  printf(GREEN "[OpenVINS-FPGA] Frame processed on FPGA! Extracted %zu corners in %.2f ms\n" RESET,
+         pts_ext.size(), hw_latency_ms);
+  fflush(stdout);
+}
+
+void TrackKLT::feed_new_camera(const CameraData &message) {
+  if (message.sensor_ids.empty() || message.sensor_ids.size() != message.images.size() || message.images.size() != message.masks.size()) {
+    PRINT_ERROR(RED "[ERROR]: MESSAGE DATA SIZES DO NOT MATCH OR EMPTY!!!\n" RESET);
+    std::exit(EXIT_FAILURE);
+  }
+
+  rT1 = boost::posix_time::microsec_clock::local_time();
+  size_t num_images = message.images.size();
+  for (size_t msg_id = 0; msg_id < num_images; msg_id++) {
+    size_t cam_id = message.sensor_ids.at(msg_id);
+    std::lock_guard<std::mutex> lck(mtx_feeds.at(cam_id));
+
+    cv::Mat img;
+    if (histogram_method == HistogramMethod::HISTOGRAM) {
+      cv::equalizeHist(message.images.at(msg_id), img);
+    } else if (histogram_method == HistogramMethod::CLAHE) {
+      double eq_clip_limit = 10.0;
+      cv::Size eq_win_size = cv::Size(8, 8);
+      cv::Ptr<cv::CLAHE> clahe = cv::createCLAHE(eq_clip_limit, eq_win_size);
+      clahe->apply(message.images.at(msg_id), img);
+    } else {
+      img = message.images.at(msg_id);
+    }
