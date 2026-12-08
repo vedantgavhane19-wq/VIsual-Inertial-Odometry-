@@ -16,13 +16,6 @@ cat << 'EOF' > ~/design_2.dts
             resets = <&zynqmp_reset 116>, <&zynqmp_reset 117>, <&zynqmp_reset 118>, <&zynqmp_reset 119>;
         };
     };
-
-    fragment@1 {
-        target = <&afi0>;
-        __overlay__ {
-            config-afi = <0 0x000>, <1 0x000>, <14 0x000>;
-        };
-    };
 };
 EOF
 sudo dtc -@ -I dts -O dtb -o /lib/firmware/xilinx/design_2/design_2.dtbo ~/design_2.dts
