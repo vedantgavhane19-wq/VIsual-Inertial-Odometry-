@@ -64,7 +64,7 @@ static constexpr int FPGA_H = 320;
 static constexpr size_t FPGA_FRAME_BYTES = FPGA_W * FPGA_H;
 static constexpr size_t FPGA_TOTAL_BYTES = FPGA_FRAME_BYTES * 2;
 static constexpr int FPGA_THRESH = 900; // Calibrated HCD threshold
-static constexpr int FPGA_K = 2621;      // k = 0.04 in Q0.16 format
+static constexpr int FPGA_K = 2621;     // k = 0.04 in Q0.16 format
 } // namespace
 
 TrackKLT::TrackKLT(std::unordered_map<size_t, std::shared_ptr<CamBase>> cameras, int numfeats, int numaruco, bool stereo,
@@ -258,20 +258,22 @@ void TrackKLT::detect_fpga(const cv::Mat &img, std::vector<cv::KeyPoint> &pts_ex
       continue;
     }
     int area = stats.at<int>(i, cv::CC_STAT_AREA);
-    // Prefer compact, sharp corners over large merged edge blobs
-    float score = (area > 0) ? (1.0f / static_cast<float>(area)) : 1.0f;
-    pts_ext.emplace_back(cx, cy, 1.0f, -1.0f, score);
+    // Reject 1-px noise specks and huge merged edge blobs
+    if (area < 2 || area > 64) {
+      continue;
+    }
+    pts_ext.emplace_back(cx, cy, 1.0f, -1.0f, static_cast<float>(area));
   }
 
-  // Sort sharpest/most compact corners first without truncating sparse regions prematurely
+  // Rank strongest multi-pixel corners first across the entire frame
   std::sort(pts_ext.begin(), pts_ext.end(),
             [](const cv::KeyPoint &a, const cv::KeyPoint &b) { return a.response > b.response; });
 
-  // 8. Throttled debug log (avoid per-frame fflush stalls)
+  // 8. Debug confirmation (prints every 10 FPGA calls; change 10 to 1 to log every call)
   static size_t frame_counter = 0;
-  if (++frame_counter % 100 == 1) {
-    PRINT_ALL(GREEN "[OpenVINS-FPGA] Extracted %zu corners in %.2f ms\n" RESET,
-              pts_ext.size(), hw_latency_ms);
+  if (++frame_counter % 10 == 1) {
+    PRINT_INFO(GREEN "[OpenVINS-FPGA] Call #%zu: Extracted %zu corners in %.2f ms\n" RESET,
+               frame_counter, pts_ext.size(), hw_latency_ms);
   }
 }
 
@@ -677,8 +679,8 @@ void TrackKLT::perform_detection_monocular(const std::vector<cv::Mat> &img0pyr, 
     filter_into_grid(pts0_ext);
   }
 
-  // Fallback to CPU FAST gridding if FPGA is inactive or produced too few usable grid points
-  if (pts0_new.size() < 20) {
+  // Fallback to CPU FAST gridding ONLY if FPGA is inactive or produced <20 raw corners / 0 grid points
+  if (!g_fpga_ready || pts0_ext.size() < 20 || pts0_new.empty()) {
     pts0_ext.clear();
     Grider_GRID::perform_griding(img0pyr.at(0), mask0_updated, valid_locs, pts0_ext,
                                  num_features, grid_x, grid_y, threshold, true);
